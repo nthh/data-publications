@@ -9,8 +9,9 @@ Browse five published global datasets in the [Portolan Browser](https://browser.
 | Free-Flowing Rivers | [Open product](https://source.coop/nthh/free-flowing-rivers) | 8,477,883 reaches from the WWF global river connectivity assessment. [Dataset guide](datasets/free-flowing-rivers/README.md) |
 | LakeATLAS | [Open product](https://source.coop/nthh/lakeatlas) | Global v1.0 lake polygons and pour points with hydro-environmental attributes. [Dataset guide](datasets/lakeatlas/README.md) |
 | GRWL raw vectors | [Open product](https://source.coop/nthh/grwl-raw) | 64.6 million detailed river observations from GRWL V01.01. The raw observations are published; the simplified GRWL summary is withheld after an upstream geometry review. [Dataset guide](datasets/grwl-raw/README.md) |
+| SNOTEL | [Open product](https://source.coop/nthh/snotel) | 3,929 USDA NRCS snow and soil-climate stations with their daily record (145 million values, 1963 to 2026-08-31), as Parquet. Not in the STAC catalog. [Dataset guide](datasets/snotel/README.md) |
 
-Each Source product pairs versioned GeoParquet and PMTiles files at its root, with field dictionaries, map styles, license information, and checksums. For exact source identity, edition, field definitions, null handling, and license conditions, use each guide's canonical `dataset.yaml` and release documentation.
+SNOTEL is the exception: it is plain Parquet, refreshed in place, and not in the STAC catalog. Each Source product pairs versioned GeoParquet and PMTiles files at its root, with field dictionaries, map styles, license information, and checksums. For exact source identity, edition, field definitions, null handling, and license conditions, use each guide's canonical `dataset.yaml` and release documentation.
 
 ## Query the river-plastic GeoParquet
 

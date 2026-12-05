@@ -1,0 +1,200 @@
+# ┌───────────────────────────────────────────────────────────────────────────┐
+# │ RUNS (2026-09-02, smoke: 3 stations x 3 days x 2 elements, 26 s):         │
+# │   output rows 5,159,762 = kept 5,159,744 + fresh 18, exactly; the lock    │
+# │   pins the published object's ETag AND every AWDB request by content sha. │
+# │   Engine pieces this landed on: api_feed (refresh-recipes/01), the        │
+# │   `write:` layer block (02), and Date32-as-ISO-text expressions           │
+# │   (`date < '2026-08-29'` compares chronologically; table_expr.rs).        │
+# │ Not yet a production artifact: run the driver (refresh.py) for the full   │
+# │ station list, validation, ledger, and upload.                             │
+# └───────────────────────────────────────────────────────────────────────────┘
+#
+# The recipe that maintains the dataset. Design brief + rulings:
+# research/refresh-recipes/README.md. What it replaces: a crawl script that
+# rewrote daily/current.parquet with no record of what it read.
+#
+# DIALECT NOTE (the reason this is `parameters:` and not the brief's `inputs:`):
+# the two spellings are mutually exclusive dialects and only one of them can be
+# driven from outside. `bind_document` (bind.rs) REFUSES supplied parameters for
+# any recipe without `spec_version: folia/0.1`, and `check_no_legacy_templates`
+# REFUSES `${inputs.*}` for any recipe with it. A recipe whose window moves every
+# day must take its window from the caller, so it is governed, and its knobs are
+# `parameters:` referenced as `{param: name}` and supplied as `--set name=value`.
+
+spec_version: folia/0.1
+name: snotel-refresh
+version: "0.1.0"
+license: Apache-2.0
+description: >
+  Rebuild the current water year of the published SNOTEL/SCAN daily table from
+  two sources: the part of the published file that is older than the refresh
+  window, and a fresh read of the window itself from the NRCS AWDB API. The
+  window exists because NRCS retro-edits history (43% of WTEQ rows carry a
+  revision), so a refresh that only appended new days would publish values NRCS
+  has since corrected. Each run pins the published object it read plus every API
+  response it fetched, so day N's lock is a receipt that names day N-1's bytes.
+
+parameters:
+
+  # No defaults on the window: a maintenance recipe that silently runs a stale
+  # window is worse than one that refuses. Callers supply all three.
+  window_start:
+    type: string
+    description: >
+      First day the API is re-read (ISO date, inclusive). Everything strictly
+      before this comes from the published file unchanged.
+  window_end:
+    type: string
+    description: >
+      Last day the API is re-read (ISO date, inclusive). Normally yesterday UTC:
+      today's values are still being posted.
+  prev_where:
+    type: string
+    description: >
+      The predicate that selects the keep-as-is part of the published file. It
+      must be exactly `date < '<window_start>'` (plain string literal: the
+      expression grammar has no DATE keyword; Date32 columns compare as ISO
+      text, which orders chronologically). It is a separate parameter
+      only because a `{param: ...}` reference substitutes a WHOLE value and
+      cannot be interpolated into the middle of a predicate string, so the
+      window would otherwise have to be written twice by hand. The driver
+      derives it from window_start (commons/publish/snotel-parquet/refresh.py,
+      `build_folia_cmd`) so the two cannot drift. A structured predicate form on
+      the table-query source would retire this parameter; see
+      .tickets/impl/refresh-recipes/02.
+  stations:
+    type: array
+    items: string
+    description: >
+      Station triplets (id:state:network) to re-read. The list IS the request
+      set, so it rides ordinary parameter identity and lands in the lock: a run
+      that fetched 1,219 stations is distinguishable from one that fetched 1,218.
+  elements:
+    type: array
+    items: string
+    description: >
+      AWDB element codes in the THREE-token wildcard spelling
+      elementCode:heightDepth:ordinal. A bare code returns ordinal 1 only
+      (probed 2026-09-02: bare TAVG omits a station's second thermometer), and
+      bare soil codes return nothing at all (probed 2026-08-31), so every
+      element is requested as ELEM:*:*. The default is the published set; a
+      narrower override produces a table the driver's checks will reject.
+    default: ["WTEQ:*:*", "SNWD:*:*", "PREC:*:*", "TOBS:*:*", "TMAX:*:*", "TMIN:*:*",
+              "TAVG:*:*", "PRCP:*:*", "SMS:*:*", "STO:*:*", "SNDN:*:*", "SNRR:*:*", "PRCPSA:*:*"]
+
+layers:
+
+  # ── SOURCES ─────────────────────────────────────────────────────────────────
+
+  prev_current:
+    type: table
+    description: >
+      The published current-water-year file, minus the refresh window. A direct
+      object URL rather than `@nrcs/snotel/daily` on purpose: the registry
+      identity resolves to the archive+current PAIR, and this recipe rewrites
+      only current.parquet. Reading the exact object also makes the chain of
+      custody literal, since the lock pins the ETag of the file this run was
+      built from.
+    uri: "https://data.source.coop/nthh/snotel/daily/current.parquet"
+    mechanism: table-query
+    params:
+      where: { param: prev_where }
+
+  fresh:
+    type: table
+    description: >
+      The refresh window, re-read from AWDB. One request per chunk of station
+      triplets, each pinned by content hash in the lock.
+    uri: "@nrcs/snotel/daily"
+    mechanism: api-feed
+    params:
+      # The daily facet has two distributions and source-coop outranks this one
+      # (priority 90 vs 20), which is correct for readers and wrong here: this is
+      # the one layer that must go to the API. Name it explicitly.
+      distribution: awdb-api
+      stations: { param: stations }
+      begin: { param: window_start }
+      end: { param: window_end }
+      elements: { param: elements }
+
+  # ── MERGE ───────────────────────────────────────────────────────────────────
+
+  fresh_aligned:
+    type: table
+    description: >
+      The refetched window in the PUBLISHED column order. api_feed emits columns
+      in sorted descriptor order; tabular_union matches by position, so the seam
+      between kept and refetched rows is exactly where an order drift would
+      refuse. This select states the published order once, in the open.
+    compute:
+      op: tabular_select
+      inputs:
+        table: { layer: fresh }
+      params:
+        columns: [station_triplet, network, state, element, depth_in, sensor_ordinal,
+                  date, value, qc_flag, qa_flag, orig_value, orig_qc_flag]
+
+  merged:
+    type: table
+    description: >
+      Kept rows followed by refetched rows. `tabular_union` requires the two
+      schemas to match exactly (column count, then per-position name, data type,
+      and field metadata) and names the first mismatch, which is the check that
+      matters here: the API path building a column one type off from the
+      published file is the failure mode that would otherwise reach the object
+      store.
+    compute:
+      op: tabular_union
+      inputs:
+        tables:
+          - { layer: prev_current }
+          - { layer: fresh_aligned }
+
+  current_next:
+    type: table
+    description: >
+      The replacement for daily/current.parquet, in the published sort order and
+      the published physical layout.
+    compute:
+      op: tabular_sort
+      inputs:
+        table: { layer: merged }
+      params:
+        by: ["element", "depth_in", "station_triplet", "sensor_ordinal", "date"]
+    # Reproduces the layout repack.py established, for the reasons it established
+    # them: 200k row groups (100k made a ~3 MB footer), zstd-9, and DELTA_BINARY_PACKED
+    # on date (pyarrow's default PLAIN int32 wrote 237 MB where delta writes 28 MB).
+    # Dictionary encoding for the string columns is the writer DEFAULT — naming a column
+    # under column_encodings is how a column OPTS OUT of dictionary pages, so only date
+    # appears here. Bloom filters are the one knob that is absent by construction:
+    # arrow-rs writes none, and DuckDB's unconditional blooms are what caused the
+    # 2,094-GET storm (docs/solutions/data-sources/parquet-bloom-filters-remote-get-storm.md).
+    write:
+      row_group_rows: 200000
+      compression: zstd
+      compression_level: 9
+      column_encodings:
+        date: delta_binary_packed
+
+  # ── LATEST ────────────────────────────────────────────────────────────────
+  #
+  # REMOVED pending a schema fix in the published mirror, and the removal is itself a
+  # finding: `latest_record` (key_fields [station_triplet, element, depth_in],
+  # time_field date) REFUSED with "key 1056:UT:SNTL|STO|-40 has 2 records tied at the
+  # newest 'date'... row order is not an answer" — and the published current.parquet
+  # really does carry 203,408 duplicate series-key rows (verified 2026-09-02): AWDB
+  # reports multiple SENSORS per (element, depth) via stationElement.ordinal, which the
+  # crawl's long format dropped. repack.py's arg_max silently picked one of each pair
+  # for the published latest.parquet; the engine op refused to guess. latest.parquet
+  # stays driver-assembled until the mirror carries the ordinal
+  # (.tickets/impl/refresh-recipes/03, finding F1).
+
+outputs:
+
+  current_next:
+    layer: current_next
+    value_kind: table
+    description: >
+      THE PRODUCT. Validated and uploaded by the driver, never by the recipe:
+      publishing is a transactional concern the engine does not own yet
+      (research/refresh-recipes/README.md, tabled item 3).

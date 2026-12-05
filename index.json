@@ -13584,6 +13584,46 @@
       }
     },
     {
+      "id": "snotel",
+      "record_path": "datasets/snotel/dataset.yaml",
+      "title": "SNOTEL and SCAN station archive (USDA NRCS)",
+      "community_url": null,
+      "family_key": null,
+      "decision": "publish_conversion",
+      "priority": "normal",
+      "publication_status": "hosted_live_refreshed",
+      "intake": {
+        "kind": "producer",
+        "reference_url": "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1",
+        "added_on": "2026-12-05"
+      },
+      "source_coop": {
+        "owner": "nthh",
+        "owner_status": "confirmed",
+        "account_verification": null,
+        "product_id": "snotel",
+        "title": "SNOTEL and SCAN station archive (USDA NRCS)",
+        "summary": "Daily snow, precipitation, temperature and soil readings from the NRCS SNOTEL, SNOWLITE and SCAN stations as Parquet, with the station map as GeoParquet, the sensor inventory, current readings and 30-year normals.",
+        "tags": [
+          "snow",
+          "snotel",
+          "scan",
+          "nrcs",
+          "hydrology",
+          "united-states",
+          "geoparquet"
+        ],
+        "license_note": "Public domain (US Government work). Cite USDA NRCS as the source. These files are a format conversion, not an NRCS product.",
+        "attribution": "Source: USDA NRCS National Water and Climate Center, Air and Water Database (AWDB).",
+        "temporal_note": "Daily values from 1963-09-30 to 2026-08-31 as hosted on 2026-12-05.",
+        "limitations": [
+          "Stations are in the United States and its territories as AWDB lists them (45 state codes in the station table). Snow courses (SNOW) are in the station table only; their semi-monthly record is not in the daily files.",
+          "Where NRCS revised a reading, the daily files carry both the current and the original value."
+        ],
+        "supplements": []
+      }
+    },
+    {
       "id": "snow_cover",
       "record_path": "candidates/snow_cover/dataset.yaml",
       "title": "Global snow cover monthly long-term (2000–2012) P90",

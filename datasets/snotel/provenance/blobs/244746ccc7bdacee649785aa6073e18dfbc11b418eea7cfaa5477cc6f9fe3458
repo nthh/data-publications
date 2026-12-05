@@ -1,0 +1,98 @@
+"""Side-effect-free input validation for the SNOTEL repacker."""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+
+RAW_COLUMNS = {
+    "station_triplet", "element", "depth_in", "sensor_ordinal", "date", "value",
+    "qc_flag", "qa_flag", "orig_value", "orig_qc_flag",
+}
+SIDECARS = {
+    "stations.parquet": {"station_triplet", "network", "state", "begin_date", "end_date"},
+    "station_elements.parquet": {"station_triplet", "element", "depth_in", "ordinal"},
+    "normals/daily_normals.parquet": {"station_triplet", "element", "month", "day", "median", "average"},
+    "normals/swe_timing.parquet": {"station_triplet", "stat", "month", "day", "value_in"},
+}
+PARTITION_NAME = re.compile(r"^[A-Z]+/[A-Z]+\.parquet$")
+DAILY_NETWORKS = {"SNTL", "SNTLT", "SCAN"}
+
+
+def expected_partitions(stations_path: Path) -> set[tuple[str, str]]:
+    """Daily network/state partitions implied by the station inventory."""
+    import pyarrow.parquet as pq
+
+    stations = pq.read_table(stations_path, columns=["network", "state"])
+    return {
+        (network, state)
+        for network, state in zip(stations.column("network").to_pylist(), stations.column("state").to_pylist())
+        if network in DAILY_NETWORKS and network and state
+    }
+
+
+def validate_repack_inputs(root: Path, raw_subdir: str = "daily-v3") -> dict:
+    """Validate required sidecars and all raw partition schemas before output mutation."""
+    root = root.expanduser().resolve()
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    errors: list[str] = []
+    for relative, required in SIDECARS.items():
+        path = root / relative
+        if not path.is_file():
+            errors.append(f"missing required sidecar: {path}")
+            continue
+        try:
+            columns = set(pq.ParquetFile(path).schema_arrow.names)
+        except Exception as exc:  # noqa: BLE001 - report corrupt input before touching publish
+            errors.append(f"unreadable required sidecar {path}: {exc}")
+            continue
+        missing = sorted(required - columns)
+        if missing:
+            errors.append(f"sidecar {path} is missing columns: {', '.join(missing)}")
+
+    raw_root = root / raw_subdir
+    raw_files = sorted(raw_root.glob("*/*.parquet")) if raw_root.is_dir() else []
+    if not raw_files:
+        errors.append(f"no raw partition files found at {raw_root}/*/*.parquet")
+    expected = expected_partitions(root / "stations.parquet") if (root / "stations.parquet").is_file() else set()
+    actual: set[tuple[str, str]] = set()
+    for path in raw_files:
+        actual.add((path.parent.name, path.stem))
+    if missing_partitions := sorted(expected - actual):
+        formatted = ", ".join(f"{network}/{state}.parquet" for network, state in missing_partitions)
+        errors.append(f"missing raw partitions required by stations.parquet: {formatted}")
+    if unexpected_partitions := sorted(actual - expected):
+        formatted = ", ".join(f"{network}/{state}.parquet" for network, state in unexpected_partitions)
+        errors.append(f"raw partitions absent from daily station inventory: {formatted}")
+    raw_rows = 0
+    raw_bytes = 0
+    for path in raw_files:
+        relative = path.relative_to(raw_root).as_posix()
+        if not PARTITION_NAME.fullmatch(relative):
+            errors.append(f"raw partition path must be NETWORK/STATE.parquet: {path}")
+            continue
+        try:
+            parquet = pq.ParquetFile(path)
+        except Exception as exc:  # noqa: BLE001 - report corrupt input before touching publish
+            errors.append(f"unreadable raw partition {path}: {exc}")
+            continue
+        columns = set(parquet.schema_arrow.names)
+        missing = sorted(RAW_COLUMNS - columns)
+        if missing:
+            errors.append(f"raw partition {path} is missing required v3 columns: {', '.join(missing)}")
+        elif not pa.types.is_integer(parquet.schema_arrow.field("sensor_ordinal").type):
+            errors.append(f"raw partition {path} has non-integer sensor_ordinal")
+        raw_rows += parquet.metadata.num_rows
+        raw_bytes += path.stat().st_size
+
+    if errors:
+        raise ValueError("repack input preflight failed:\n- " + "\n- ".join(errors))
+    return {
+        "root": root,
+        "raw_root": raw_root,
+        "raw_files": raw_files,
+        "raw_rows": raw_rows,
+        "raw_bytes": raw_bytes,
+    }

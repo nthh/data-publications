@@ -1,0 +1,44 @@
+# snotel-parquet — the AWDB station archive as GeoParquet
+
+Source Coop candidate **A7** (docs/strategy/SOURCE_COOP_PUBLISHING.md), scoped
+2026-08-31. USDA NRCS AWDB daily station series — SNOTEL (SNTL, 930), SNOWLITE
+(SNTLT, 59), SCAN (230) and the manual snow courses (SNOW, 2,708; period of
+record reaches back toward the 1930s) — as a partitioned, zstd GeoParquet
+archive plus a stations table with geometry embedded. Public domain upstream
+(USDA); anonymous REST API (`wcc.sc.egov.usda.gov/awdbRestApi`).
+
+Nobody serves this columnar today (checked 2026-08-31): the live alternative is
+`egagli/snotel_ccss_stations` (per-station CSVs on GitHub raw, daily Actions
+refresh — cite and notify, not compete), `scottyhq/snotel` is a stale 2023
+notebook/JSON experiment, and Source Coop has no in-situ snow data at all.
+
+## Layout
+
+```
+stations.parquet             one row per station: triplet, network, state, name,
+                             lat/lon/elevation, begin/end, county, huc,
+                             geometry (WKB point)
+daily/<network>/<state>.parquet
+                             long format: station_triplet, element, date, value
+```
+
+Elements v0: WTEQ (SWE), SNWD (depth), PREC (accum precip), TOBS, TMAX, TMIN.
+Long format sorted (element, station_triplet, date), zstd — DuckDB range-reads
+one element for one state without touching the rest.
+
+## Run
+
+```
+python3 fetch_stations.py --out ~/folia-bench-artifacts/snotel-parquet
+python3 backfill.py --stations ~/folia-bench-artifacts/snotel-parquet/stations.parquet \
+  --out ~/folia-bench-artifacts/snotel-parquet --states UT     # pilot
+python3 backfill.py --stations ... --out ...                   # full, resumable
+```
+
+Large artifacts live in `~/folia-bench-artifacts/snotel-parquet/` until the
+Source Coop publish (needs account creds); code and the TRACKER live here.
+
+First consumer: demos/snow-history-wasatch's F1/F2 melt-out floors (Snowbird /
+Brighton SWE). The registry record `@nrcs/snotel` (AWDB driver,
+folia/connectors/nrcs_snotel.py) gains a `distributions:` entry pointing at the
+published archive once it is up.

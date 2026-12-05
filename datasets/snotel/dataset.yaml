@@ -1,0 +1,116 @@
+schema_version: 1
+id: snotel
+title: SNOTEL and SCAN station archive (USDA NRCS)
+intake:
+  kind: producer
+  reference_url: https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1
+  added_on: '2026-12-05'
+triage:
+  decision: publish_conversion
+  priority: normal
+  rationale: The NRCS Air and Water Database (AWDB) serves its station and daily series only through a
+    live REST API. The product at source.coop/nthh/snotel (published 2026-09-02) holds the SNOTEL,
+    SNOWLITE and SCAN stations, their daily record, the sensor inventory, current readings and 30-year
+    normals as GeoParquet that a reader can query in place. This record adds that product to the
+    repository. The data files are built by the Folia project's code, pinned under provenance/; none
+    were rebuilt here.
+source:
+  producer: USDA Natural Resources Conservation Service (NRCS), National Water and Climate Center
+  name: Air and Water Database (AWDB) REST API, v1
+  url: https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1
+  station_table_request: /stations?activeOnly=false
+  license: Public domain (US Government work)
+  license_url: https://www.usa.gov/government-works
+  license_note: The producer code states the data are public domain upstream. NRCS pages could not be
+    read by an automated client on 2026-12-05 (HTTP 403), so no NRCS attribution page is quoted. The
+    attribution below names NRCS as the source.
+  networks:
+    SNTL: SNOTEL snow telemetry
+    SNTLT: SNOWLITE
+    SCAN: Soil Climate Analysis Network
+    SNOW: manual snow courses (station table only)
+  version_checked_on: '2026-12-05'
+  observation_vintage: Station table fetched 2026-09-02 (the hosted file's modification time). Daily
+    series run to 2026-08-31 on 2026-12-05.
+build:
+  status: hosted_product_recorded
+  entrypoint: commons/publish/snotel-parquet/fetch_stations.py
+  refresh_entrypoint: commons/publish/snotel-parquet/refresh.py
+  producer_repository: Folia, commons/publish/snotel-parquet and registry/recipes/snotel-refresh
+  producer_revision: cd9d3f633fc20b94acc68bc21090e800669390b6
+  producer_revision_note: Folia branch snotel-index; recorded before it landed on Folia's main.
+  environment: datasets/snotel/uv.lock
+  provenance_path: datasets/snotel/provenance/index.json
+  local_scripts:
+  - datasets/snotel/fetch_stations.py
+  - datasets/snotel/stations_index.py
+  - datasets/snotel/test_stations_index.py
+  outputs:
+  - format: GeoParquet
+    role: stations.parquet, 3,929 stations with WKB point geometry
+  - format: Parquet
+    role: daily/archive.parquet and daily/current.parquet, long-format daily values
+  - format: Parquet
+    role: latest.parquet, station_elements.parquet, normals/daily_normals.parquet, normals/swe_timing.parquet
+  - format: JSON
+    role: stations.json, index of the 1,186 stations that report now (not hosted yet)
+  checks_run_here:
+  - uv run --locked python -m unittest test_stations_index (3 tests, from datasets/snotel)
+  - stations_index.py rebuilt stations.json byte for byte from the hosted stations.parquet (sha256 52a9a3a1f0b5843fce5f22aa7327cb0ed04f5448c792173405d4885ec362311b)
+publication:
+  status: hosted_live_refreshed
+  status_note: Not 'published' in this repository's sense. A catalog entry needs an immutable release
+    package, a checksum-bound manifest and a hosting report; this product is rewritten in place by
+    its refresh and has none of those. It therefore has no generated STAC collection yet.
+  source_cooperative:
+    status: hosted_unverified_here
+    owner: nthh
+    product: snotel
+    url: https://source.coop/nthh/snotel
+    visibility: public
+  hosted_files_observed_2026_12_05:
+    base_url: https://data.source.coop/nthh/snotel/
+    stations.parquet: {bytes: 331751, rows: 3929, sha256: 52a9a3a1f0b5843fce5f22aa7327cb0ed04f5448c792173405d4885ec362311b, modified: '2026-09-02'}
+    daily/archive.parquet: {bytes: 174771992, rows: 139808236, dates: 1963-09-30 to 2025-09-30, modified: '2026-09-02'}
+    daily/current.parquet: {bytes: 6631072, rows: 5205159, dates: 2025-10-01 to 2026-08-31, modified: '2026-09-02'}
+    latest.parquet: {bytes: 47025, rows: 16849, newest_reading: '2026-08-31', modified: '2026-09-02'}
+    station_elements.parquet: {bytes: 221026, rows: 211924, modified: '2026-09-02'}
+    normals/daily_normals.parquet: {bytes: 1097729, rows: 553557, modified: '2026-09-02'}
+    normals/swe_timing.parquet: {bytes: 10972, rows: 2232, modified: '2026-09-02'}
+    stations.json: not_hosted_404_on_2026_12_05
+  limits:
+  - The daily refresh described in refresh.py is a design. On 2026-12-05 the hosted daily files still
+    ended on 2026-08-31 and every hosted file was last modified 2026-09-02, so no refresh has run
+    since then.
+  - Hosted bytes were read by anonymous range requests (row counts, date spans, one sha256). No full
+    hosting report of the kind other records bind was made.
+  - Values are as the AWDB REST API served them. NRCS revises history, so a later read can differ.
+  - The Folia scripts for the daily archive, refresh and normals are pinned as bytes only; they read a
+    Folia recipe and were not run from this repository.
+  source_coop:
+    owner: nthh
+    owner_status: confirmed
+    account_verification: null
+    product_id: snotel
+    title: SNOTEL and SCAN station archive (USDA NRCS)
+    summary: Daily snow, precipitation, temperature and soil readings from the NRCS SNOTEL, SNOWLITE
+      and SCAN stations as Parquet, with the station map as GeoParquet, the sensor inventory, current
+      readings and 30-year normals.
+    tags:
+    - snow
+    - snotel
+    - scan
+    - nrcs
+    - hydrology
+    - united-states
+    - geoparquet
+    license_note: Public domain (US Government work). Cite USDA NRCS as the source. These files are a
+      format conversion, not an NRCS product.
+    attribution: 'Source: USDA NRCS National Water and Climate Center, Air and Water Database (AWDB).'
+    temporal_note: Daily values from 1963-09-30 to 2026-08-31 as hosted on 2026-12-05.
+    limitations:
+    - Stations are in the United States and its territories as AWDB lists them (45 state codes in the
+      station table). Snow courses (SNOW) are in the station table only; their semi-monthly record is
+      not in the daily files.
+    - Where NRCS revised a reading, the daily files carry both the current and the original value.
+    supplements: []

@@ -4,6 +4,7 @@ The seven published products are [Free-Flowing Rivers](free-flowing-rivers/READM
 
 Other retained workspaces:
 
+- [SNOTEL](snotel/README.md) — hosted on Source Cooperative and recorded from the hosted files; refreshed in place, so no catalog entry yet.
 - [GRWL simplified summary](grwl/README.md) — publication withheld after source-quality review.
 - [GRIP4](grip/README.md) — historical research retained; no prepared release or current-road claim.
 - [JRC Global Surface Water Occurrence](jrc-gsw-occurrence/README.md) — sample-qualified for reuse; no local raster release.

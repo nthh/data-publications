@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Fetch NRCS 30-year normals: day-of-year medians/averages + SWE timing stats.
+
+AWDB serves normals as riders on /data (`centralTendencyType=MEDIAN|AVERAGE`): each
+returned value carries a `median` (or `average`) for that calendar day, and the WTEQ
+series carries station-level `timingCentralTendencies` (medianPeak / medianOnset /
+medianMeltout). We request one complete recent water year per station chunk and keep
+the (month, day) -> normal mapping, discarding the observations themselves.
+
+Two tables:
+  normals/daily_normals.parquet   station_triplet, element, month, day, median, average
+  normals/swe_timing.parquet      station_triplet, stat, month, day, value_in
+
+Caveats: the window (WY2025: 2024-10-01..2025-09-30) has no Feb 29, so leap day is
+absent; a day is absent entirely when the station reported nothing that day that year
+(the normal exists upstream but had no row to ride on). Snow networks only — SCAN
+stations have no SWE and NRCS publishes no soil normals here.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+AWDB = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1"
+ELEMENTS = ("WTEQ", "SNWD", "PREC")
+WINDOW = ("2024-10-01", "2025-09-30")
+CHUNK = 10
+SLEEP_S = 0.5
+
+
+def fetch(triplets: list[str], tendency: str) -> list[dict]:
+    q = urllib.parse.urlencode(
+        {
+            "stationTriplets": ",".join(triplets),
+            "elements": ",".join(ELEMENTS),
+            "duration": "DAILY",
+            "beginDate": WINDOW[0],
+            "endDate": WINDOW[1],
+            "centralTendencyType": tendency,
+        }
+    )
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(f"{AWDB}/data?{q}", timeout=300) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                break
+            time.sleep(5 * (attempt + 1))
+        except Exception:  # noqa: BLE001
+            break
+    if len(triplets) == 1:
+        print(f"    SKIP {triplets[0]} ({tendency})")
+        return []
+    mid = len(triplets) // 2
+    return fetch(triplets[:mid], tendency) + fetch(triplets[mid:], tendency)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stations", required=True)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    import pyarrow as pa
+    import pyarrow.compute as pc  # noqa: F401 — parity with sibling scripts
+    import pyarrow.parquet as pq
+
+    st = pq.read_table(args.stations, columns=["station_triplet", "network"])
+    triplets = [
+        t
+        for t, n in zip(st.column("station_triplet").to_pylist(), st.column("network").to_pylist())
+        if n in ("SNTL", "SNTLT")
+    ]
+    triplets.sort()
+    print(f"{len(triplets)} snow-network stations")
+
+    # normals[(triplet, element, month, day)] = {"median": x, "average": y}
+    normals: dict[tuple[str, str, int, int], dict[str, float]] = {}
+    timing_rows: list[tuple[str, str, int, int, float]] = []
+    for tendency, key in (("MEDIAN", "median"), ("AVERAGE", "average")):
+        for i in range(0, len(triplets), CHUNK):
+            chunk = triplets[i : i + CHUNK]
+            for block in fetch(chunk, tendency):
+                triplet = block.get("stationTriplet", "")
+                for series in block.get("data", []):
+                    elem = series.get("stationElement", {}).get("elementCode", "")
+                    if elem not in ELEMENTS:
+                        continue
+                    if tendency == "MEDIAN" and elem == "WTEQ":
+                        for stat, v in (series.get("timingCentralTendencies") or {}).items():
+                            if v and v.get("month") is not None:
+                                timing_rows.append(
+                                    (triplet, stat, int(v["month"]), int(v["day"]), float(v.get("value", 0.0)))
+                                )
+                    for v in series.get("values", []):
+                        ct = v.get(key)
+                        if ct is None:
+                            continue
+                        y, m, d = v["date"].split("-")
+                        normals.setdefault((triplet, elem, int(m), int(d)), {})[key] = float(ct)
+            if i % (CHUNK * 10) == 0:
+                print(f"  {tendency}: {min(i + CHUNK, len(triplets))}/{len(triplets)} stations")
+            time.sleep(SLEEP_S)
+
+    out = Path(args.out).expanduser() / "normals"
+    out.mkdir(parents=True, exist_ok=True)
+    keys = sorted(normals)
+    daily = pa.table(
+        {
+            "station_triplet": pa.array([k[0] for k in keys], pa.string()),
+            "element": pa.array([k[1] for k in keys], pa.string()),
+            "month": pa.array([k[2] for k in keys], pa.int8()),
+            "day": pa.array([k[3] for k in keys], pa.int8()),
+            "median": pa.array([normals[k].get("median") for k in keys], pa.float32()),
+            "average": pa.array([normals[k].get("average") for k in keys], pa.float32()),
+        }
+    )
+    pq.write_table(daily, out / "daily_normals.parquet", compression="zstd", row_group_size=100_000)
+    timing_rows.sort()
+    timing = pa.table(
+        {
+            "station_triplet": pa.array([r[0] for r in timing_rows], pa.string()),
+            "stat": pa.array([r[1] for r in timing_rows], pa.string()),
+            "month": pa.array([r[2] for r in timing_rows], pa.int8()),
+            "day": pa.array([r[3] for r in timing_rows], pa.int8()),
+            "value_in": pa.array([r[4] for r in timing_rows], pa.float32()),
+        }
+    )
+    pq.write_table(timing, out / "swe_timing.parquet", compression="zstd")
+    print(f"wrote {out}/daily_normals.parquet ({daily.num_rows:,} rows) and swe_timing.parquet ({timing.num_rows:,} rows)")
+
+
+if __name__ == "__main__":
+    main()
