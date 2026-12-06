@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Repack the raw crawl into the publish tree (v3 layout).
+
+Partition when big, sort when small: at 440 MB the reader's product is a handful of
+well-sorted single files, not a 64-file hive tree (writer-thinking; retired 2026-09-02
+with Nathan's "why do we need state files?"). network/state become real columns.
+Deterministic semantic names because the CDN serves files, not listings: every query
+addresses fixed URLs, no globs.
+
+  publish/
+    stations.parquet           GeoParquet 1.1 station map
+    station_elements.parquet   sensor inventory
+    latest.parquet             newest reading per (station, element, depth) series
+    normals/daily_normals.parquet, normals/swe_timing.parquet
+    daily/archive.parquet      history through the last completed water year (Sep 30)
+    daily/current.parquet      the current water year (the daily job rewrites this)
+
+Long schema (v3): station_triplet, network, state, element, depth_in,
+sensor_ordinal, date, value, qc_flag, qa_flag, orig_value, orig_qc_flag.
+Sorted (element, depth_in, station_triplet, sensor_ordinal, date); zstd; 200k
+row groups (100k made a ~3 MB footer on the big file; 200k halves footer weight
+and still prunes to <=2 groups per query).
+
+sensor_ordinal (v3, 2026-09-02, finding F1): AWDB reports co-located sensors as
+separate series distinguished only by stationElement.ordinal; v2 dropped it and
+collapsed 3,632 series at 934 stations into duplicate keys. The series key is
+(station_triplet, element, depth_in, sensor_ordinal) everywhere, latest included.
+
+DuckDB does the heavy lift (out-of-core sort of 145M rows).
+
+Usage: repack.py [root] [raw_subdir]   raw_subdir defaults to daily-v3 under root.
+"""
+import datetime
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from repack_inputs import validate_repack_inputs
+
+
+def verify_staged_publish(publish: pathlib.Path) -> None:
+    """Check the staged outputs before they replace the previous publish tree."""
+    import pyarrow.parquet as pq
+
+    expected = (
+        "stations.parquet",
+        "station_elements.parquet",
+        "latest.parquet",
+        "normals/daily_normals.parquet",
+        "normals/swe_timing.parquet",
+        "daily/archive.parquet",
+        "daily/current.parquet",
+    )
+    missing = [name for name in expected if not (publish / name).is_file()]
+    if missing:
+        raise RuntimeError(f"staged publish is missing outputs: {', '.join(missing)}")
+    for name in ("daily/archive.parquet", "daily/current.parquet", "latest.parquet"):
+        path = publish / name
+        try:
+            columns = set(pq.ParquetFile(path).schema_arrow.names)
+        except Exception as exc:  # noqa: BLE001 - do not promote corrupt output
+            raise RuntimeError(f"staged output is not readable Parquet: {path}: {exc}") from exc
+        if "sensor_ordinal" not in columns:
+            raise RuntimeError(f"staged output lacks sensor_ordinal: {path}")
+
+
+def promote_staged_publish(stage: pathlib.Path, publish: pathlib.Path) -> None:
+    """Promote a fully validated sibling directory, restoring the old tree on error."""
+    backup = publish.parent / f".publish-backup-{uuid.uuid4().hex}"
+    had_previous = publish.exists()
+    if had_previous:
+        publish.rename(backup)
+    try:
+        stage.rename(publish)
+    except Exception:
+        if had_previous and backup.exists() and not publish.exists():
+            backup.rename(publish)
+        raise
+    if had_previous:
+        try:
+            shutil.rmtree(backup)
+        except OSError as exc:
+            print(f"warning: new publish installed; prior tree remains at {backup}: {exc}", file=sys.stderr)
+
+
+def main() -> None:
+    root = pathlib.Path(os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else "~/folia-bench-artifacts/snotel-parquet")).resolve()
+    raw_subdir = sys.argv[2] if len(sys.argv) > 2 else "daily-v3"
+    # All required inputs, including every v3 ordinal column and copied sidecar, are
+    # verified before the existing publish directory is even considered for replacement.
+    inputs = validate_repack_inputs(root, raw_subdir)
+    print(
+        f"input preflight ok: {len(inputs['raw_files'])} raw files, "
+        f"{inputs['raw_rows']:,} rows, {inputs['raw_bytes']:,} bytes"
+    )
+
+    publish = root / "publish"
+    stage = pathlib.Path(tempfile.mkdtemp(prefix=".publish-staging-", dir=root))
+    try:
+        (stage / "daily").mkdir(parents=True)
+        (stage / "normals").mkdir()
+        shutil.copy2(root / "stations.parquet", stage / "stations.parquet")
+        shutil.copy2(root / "station_elements.parquet", stage / "station_elements.parquet")
+        for f in ("daily_normals.parquet", "swe_timing.parquet"):
+            shutil.copy2(root / "normals" / f, stage / "normals" / f)
+
+        today = datetime.date.today()
+        wy_end = datetime.date(today.year if today >= datetime.date(today.year, 10, 1) else today.year - 1, 9, 30)
+
+        raw = inputs["raw_root"] / "*" / "*.parquet"
+        base = f"""
+CREATE VIEW rows AS
+SELECT regexp_extract(filename, '/([A-Z]+)/[A-Z]+\\.parquet$', 1) AS network,
+       regexp_extract(filename, '/([A-Z]+)\\.parquet$', 1) AS state,
+       station_triplet, element, depth_in, sensor_ordinal, date, value,
+       qc_flag, qa_flag, orig_value, orig_qc_flag
+FROM read_parquet('{raw}', filename=true);
+"""
+        cols = "station_triplet, network, state, element, depth_in, sensor_ordinal, date, value, qc_flag, qa_flag, orig_value, orig_qc_flag"
+        sort = "ORDER BY element, depth_in, station_triplet, sensor_ordinal, date"
+        sql = f"""
+{base}
+COPY (SELECT {cols} FROM rows WHERE date <= DATE '{wy_end}' {sort})
+  TO '{stage}/daily/archive.parquet' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 200_000);
+COPY (SELECT {cols} FROM rows WHERE date > DATE '{wy_end}' {sort})
+  TO '{stage}/daily/current.parquet' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 200_000);
+COPY (SELECT station_triplet, network, state, element, depth_in, sensor_ordinal,
+             CAST(arg_max(date, date) AS timestamp) AS datetime,
+             'DAILY' AS duration,
+             arg_max(value, date) AS value, arg_max(qc_flag, date) AS qc_flag
+      FROM rows WHERE date >= DATE '{wy_end}' - INTERVAL 400 DAY
+      GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY element, depth_in, station_triplet, sensor_ordinal)
+  TO '{stage}/latest.parquet' (FORMAT parquet, COMPRESSION zstd);
+-- latest is a freshness CONTRACT, not a cadence: datetime + duration now so the
+-- refresh job can later feed it from AWDB hourly without a schema break.
+SELECT 'archive' AS f, count(*) FROM read_parquet('{stage}/daily/archive.parquet')
+UNION ALL SELECT 'current', count(*) FROM read_parquet('{stage}/daily/current.parquet')
+UNION ALL SELECT 'latest', count(*) FROM read_parquet('{stage}/latest.parquet');
+"""
+        subprocess.run(["duckdb", "-c", sql], check=True)
+
+        # Strip bloom filters (pyarrow writes none by default). DuckDB's writer blooms every
+        # dict-encoded column chunk; remote DuckDB readers then fetch blooms for ALL row groups
+        # before stats can prune -> measured 2,094 GETs / 37 s for a query the footer stats
+        # answer alone. On this sorted file min/max stats prune perfectly; blooms are pure tax.
+        import pyarrow.parquet as pq
+        DICT_COLS = ["station_triplet", "network", "state", "element", "qc_flag", "qa_flag", "orig_qc_flag"]
+        for name in ("daily/archive.parquet", "daily/current.parquet"):
+            src = stage / name
+            tmp = src.with_suffix(".noblooms.parquet")
+            pf = pq.ParquetFile(src)
+            writer = pq.ParquetWriter(
+                tmp, pf.schema_arrow, compression="zstd", compression_level=9,
+                use_dictionary=DICT_COLS, column_encoding={"date": "DELTA_BINARY_PACKED"},
+            )
+            for batch in pf.iter_batches(batch_size=200_000):
+                writer.write_batch(batch)
+            writer.close()
+            tmp.rename(src)
+
+        verify_staged_publish(stage)
+        promote_staged_publish(stage, publish)
+        print(f"water-year boundary: {wy_end}; tree at {publish}")
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+
+if __name__ == "__main__":
+    main()

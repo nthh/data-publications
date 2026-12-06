@@ -1,0 +1,83 @@
+# snotel-refresh
+
+The recipe that maintains a published dataset. It rebuilds the current water year
+of `daily/current.parquet` in the SNOTEL and SCAN archive on Source Cooperative
+(source.coop/nthh/snotel) from two inputs: the part of the published file that is
+older than the refresh window, and a fresh read of the window itself from the
+NRCS AWDB API.
+
+Status: DRAFT. The `api_feed` source op and the `write:` layer block do not exist
+yet, so this document does not bind. See `.tickets/impl/refresh-recipes/`.
+
+## What it computes
+
+```
+prev_current   the published current.parquet, where date < window_start
+fresh          the window re-read from AWDB, chunked over the station list
+merged         prev_current rows followed by fresh rows (tabular_union)
+current_next   sorted by element, depth_in, station_triplet, date, written
+               with the published layout
+latest_raw     newest row per station/element/depth series (latest_record)
+latest_next    that, shaped toward the published latest.parquet
+```
+
+`latest_next` is not yet the published `latest.parquet`, for two reasons written
+out in the recipe: the native expression subset has no date-to-timestamp cast, so
+the published `datetime` column cannot be minted, and the published file covers a
+400-day window over the whole archive while `merged` covers only the current water
+year. The driver keeps assembling that file until both are closed.
+
+The window exists because NRCS revises history. About 43 percent of WTEQ rows
+carry a revision, so a refresh that only appended yesterday would keep publishing
+values NRCS has since corrected. The trailing window re-reads recent history
+instead of assuming it is settled.
+
+## How the driver invokes it
+
+`commons/publish/snotel-parquet/refresh.py` owns everything the recipe
+deliberately does not: the window arithmetic, the station list, validation of the
+result, upload, the run ledger, and for now the published `latest.parquet`. It
+stages a copy of this recipe into its workdir and runs:
+
+```
+folia run <staged-recipe-dir> --local \
+  --set window_start=2026-06-04 \
+  --set window_end=2026-09-01 \
+  --set "prev_where=date < DATE '2026-06-04'" \
+  --set elements=[WTEQ,SNWD,...] \
+  --set stations=[301:UT:SNTL,...]
+```
+
+`prev_where` is derived by the driver from `window_start` rather than written by
+hand, because a `{param: name}` reference substitutes a whole value and cannot be
+interpolated into the middle of a predicate string. The two must agree, so one of
+them is computed from the other.
+
+The recipe writes `.folia/tables/current_next.parquet` next to the staged copy.
+Nothing is published until the driver has checked the schema against the live
+file, confirmed the row count did not shrink, and confirmed the date range covers
+the whole water year with no gap at the seam.
+
+## The provenance chain
+
+Every run writes a `folia.lock.json` that pins what it actually read: the ETag
+and content hash of the published object it kept rows from, and one pinned
+request per AWDB chunk it fetched. The driver archives that lock under
+`locks/YYYY-MM-DD.lock.json` and appends one line to `refresh_ledger.jsonl`.
+
+The useful property is that the locks chain. Day N read the object day N-1
+uploaded, so day N's lock names day N-1's bytes, and the ledger line that says
+day N-1 uploaded names the lock that produced them. Walking backwards from any
+published file reaches the API responses it came from, one day at a time, without
+trusting a narrative about what the job did.
+
+A lock is a receipt of acquisition, not a promise of re-readability. AWDB serves
+current values, not the values it served in June, so a cold replay of an old lock
+refetches the pinned URLs and refuses if they now differ. That refusal is the
+point: it is how a silent upstream revision becomes visible.
+
+## Related
+
+- `research/refresh-recipes/README.md` (design brief and the rulings behind it)
+- `registry/datasets/nrcs/snotel/daily/distributions/awdb-api.yaml` (the feed descriptor)
+- `commons/publish/snotel-parquet/TRACKER.md` (the mirror's decision log)

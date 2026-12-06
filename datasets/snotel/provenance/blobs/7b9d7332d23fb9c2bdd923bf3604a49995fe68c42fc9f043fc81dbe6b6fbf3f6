@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Refresh the published current water year by running the maintenance recipe.
+
+The crawl scripts in this directory build the archive; this one keeps it true.
+It is the driver half of `registry/recipes/snotel-refresh` and owns exactly the
+work the recipe deliberately does not: the window arithmetic, the station list,
+validation of what came back, upload, and the run ledger. The fetch, the merge,
+the sort and the write live in the recipe, where they are inspectable and where
+every run's lock records what was actually read. `latest.parquet` is the seam
+that is moving: the recipe can now express it (`latest_record`), but not yet in
+the published shape, so it is assembled here unless `--latest-from recipe` says
+otherwise.
+
+Idempotent by design, because the schedule that calls it will double-fire: it
+computes the target window, checks the ledger and the published object's own
+max(date), and becomes a no-op when the work is already done.
+
+  python3 refresh.py --workdir ~/folia-bench-artifacts/snotel-refresh --dry-run
+  python3 refresh.py --workdir ~/folia-bench-artifacts/snotel-refresh          # builds, prints the upload
+  python3 refresh.py --workdir ~/folia-bench-artifacts/snotel-refresh --upload # publishes
+
+Under --workdir:
+  run/            the staged recipe copy and its .folia outputs (never the repo tree)
+  publish/        the files that would be uploaded, in their published key layout
+  locks/          one folia.lock.json per run date; the audit trail
+  refresh_ledger.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PUBLISH_BASE = "https://data.source.coop/nthh/snotel/"
+# Uploads go to the bucket, not the CDN. Both traps recorded in
+# registry/sources/source-coop/nthh.yaml, both hit for real 2026-09-02: the signing
+# region must be us-west-2 (a regionless profile signs us-east-1 and every PUT fails
+# SignatureDoesNotMatch while reads keep working), and aws-cli v2's default integrity
+# checksums must be relaxed for the Source Coop shim.
+S3_BASE = "s3://us-west-2.opendata.source.coop/nthh/snotel/"
+S3_ENDPOINT = "https://data.source.coop"
+S3_REGION = "us-west-2"
+S3_CHECKSUM_ENV = {
+    "AWS_REQUEST_CHECKSUM_CALCULATION": "when_required",
+    "AWS_RESPONSE_CHECKSUM_VALIDATION": "when_required",
+}
+
+# The trailing window, from the design brief (research/refresh-recipes/README.md).
+# It is a window rather than "yesterday" because NRCS retro-edits history: 43% of WTEQ
+# rows carry a revision, so an append-only refresh keeps publishing values that have
+# since been corrected. 90 days is NOT yet backed by a measurement of how far back the
+# edits actually reach; when that probe exists, it sets this number.
+WINDOW_DAYS = 90
+# Telemetry networks only. SNOW (manual courses) reports SEMIMONTHLY, not DAILY, and is
+# excluded from the daily table entirely (backfill.py --networks note, probed 2026-08-31).
+NETWORKS = ("SNTL", "SNTLT", "SCAN")
+# AWDB's "still reporting" sentinel: an active station's end_date is a year-2100 stamp.
+# The column is free text in the fixed 'YYYY-MM-DD HH:MM' shape, so a lexicographic
+# compare is a date compare here. Probed 2026-09-02: 1,186 of 1,221 stations active.
+ACTIVE_END_DATE = "2100-01-01"
+# Within a water year the table only grows, so a refresh that comes back smaller means
+# the API answered with less than the archive already holds. The 1% is slack for genuine
+# deletions (NRCS withdrawing bad rows), not for a partial fetch.
+MIN_ROW_RATIO = 0.99
+# latest.parquet's lookback, carried over from repack.py so the two writers agree: a
+# series with no reading in the last 400 days has stopped, and drops out of "latest".
+LATEST_TRAILING_DAYS = 400
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+RECIPE_DIR = REPO_ROOT / "registry" / "recipes" / "snotel-refresh"
+# The recipe's terminal outputs, at the path `folia run` writes table outputs to.
+PRODUCED_REL = Path(".folia") / "tables" / "current_next.parquet"
+PRODUCED_LATEST_REL = Path(".folia") / "tables" / "latest_next.parquet"
+LOCK_NAME = "folia.lock.json"
+
+
+def water_year_start(day: datetime.date) -> datetime.date:
+    """Oct 1 of the water year `day` falls in. Same boundary repack.py splits on."""
+    year = day.year if day >= datetime.date(day.year, 10, 1) else day.year - 1
+    return datetime.date(year, 10, 1)
+
+
+def previous_water_year_correction_window(
+    wy_start: datetime.date, window_days: int = WINDOW_DAYS
+) -> tuple[datetime.date, datetime.date]:
+    """The final trailing correction window that must be refreshed before rollover."""
+    end = wy_start - datetime.timedelta(days=1)
+    start = max(water_year_start(end), end - datetime.timedelta(days=window_days - 1))
+    return start, end
+
+
+def dates_within_water_year(stats: dict, wy_start: datetime.date) -> bool:
+    """Whether a nonempty current file contains only dates in the active water year."""
+    minimum, maximum = stats["min_date"], stats["max_date"]
+    if minimum is None or maximum is None:
+        return False
+    next_start = datetime.date(wy_start.year + 1, 10, 1)
+    return minimum >= wy_start and maximum < next_start
+
+
+def resolve_folia_bin(explicit: str | None = None) -> str:
+    """Use the repository's Rust engine by default; preserve an explicit override."""
+    return explicit if explicit is not None else str(REPO_ROOT / "products/sdk/target/release/folia")
+
+
+def target_window(today: datetime.date, window_days: int) -> tuple[datetime.date, datetime.date]:
+    """Trailing window ending yesterday. Today is excluded: its values are still landing."""
+    end = today - datetime.timedelta(days=1)
+    start = end - datetime.timedelta(days=window_days - 1)
+    # Never reach back past the start of the water year the file covers; current.parquet
+    # does not hold those rows, so a wider window would ask the recipe to merge across the
+    # archive boundary.
+    return max(start, water_year_start(end)), end
+
+
+def read_ledger(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def completed_run(entries: list[dict], start: datetime.date, end: datetime.date) -> dict | None:
+    """A prior run of THIS window that actually published. A dry or unuploaded run does
+    not count as maintenance, so it never suppresses the next attempt."""
+    for entry in reversed(entries):
+        if (
+            entry.get("window_start") == start.isoformat()
+            and entry.get("window_end") == end.isoformat()
+            and entry.get("uploaded")
+        ):
+            return entry
+    return None
+
+
+def published_stats(con, url: str) -> dict:
+    """Schema, row count and date span of a published parquet object, read remotely."""
+    schema = [(name, dtype) for name, dtype, *_ in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{url}')").fetchall()]
+    rows, min_date, max_date = con.execute(
+        f"SELECT count(*), min(date), max(date) FROM read_parquet('{url}')"
+    ).fetchone()
+    return {"schema": schema, "rows": rows, "min_date": min_date, "max_date": max_date}
+
+
+def preflight_current(
+    published: dict,
+    wy_start: datetime.date,
+    archive_schema: list[tuple[str, str]] | None = None,
+) -> None:
+    """Refuse refreshes that cannot safely preserve the published series identity.
+
+    The ordinal change is a data migration, not a nullable-column default: the old
+    archive does not say which co-located sensor produced an observation. Likewise,
+    the first run in a new water year needs the old current file promoted into the
+    archive before current can be replaced. Check both before fetching AWDB data.
+    """
+    for artifact, schema in (
+        ("daily/current.parquet", published["schema"]),
+        ("daily/archive.parquet", archive_schema),
+    ):
+        if schema is None:
+            continue
+        columns = {name for name, _dtype in schema}
+        if "sensor_ordinal" not in columns:
+            raise RuntimeError(
+                f"published {artifact} has no sensor_ordinal; a full repack "
+                "from ordinal-aware source data and republication are required before refresh"
+            )
+    if not dates_within_water_year(published, wy_start):
+        correction_start, correction_end = previous_water_year_correction_window(wy_start)
+        raise RuntimeError(
+            f"published daily/current.parquet has date span {published['min_date']} .. "
+            f"{published['max_date']}, outside water year {wy_start} .. "
+            f"{datetime.date(wy_start.year + 1, 9, 30)}; complete the water-year "
+            f"rollover by re-reading the closed-year correction tail {correction_start} "
+            f"through {correction_end}, then promote the corrected prior current file "
+            "into daily/archive.parquet before refresh"
+        )
+
+
+def published_schema(con, url: str) -> list[tuple[str, str]]:
+    """Read a Parquet footer schema without scanning its rows."""
+    return [
+        (name, dtype)
+        for name, dtype, *_ in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{url}')"
+        ).fetchall()
+    ]
+
+
+def element_counts(con, url: str) -> dict[str, int]:
+    return dict(con.execute(f"SELECT element, count(*) FROM read_parquet('{url}') GROUP BY 1").fetchall())
+
+
+def active_triplets(con, stations_url: str) -> list[str]:
+    networks = ", ".join(f"'{n}'" for n in NETWORKS)
+    rows = con.execute(
+        f"""
+        SELECT station_triplet FROM read_parquet('{stations_url}')
+        WHERE network IN ({networks}) AND end_date >= '{ACTIVE_END_DATE}'
+        ORDER BY station_triplet
+        """
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def yaml_list(values: list[str]) -> str:
+    """A YAML flow sequence for `--set`. The CLI parses the value as YAML and falls back
+    to a bare string, so the quoting has to survive the shell AND the YAML parse."""
+    return "[" + ",".join(json.dumps(v) for v in values) + "]"
+
+
+def build_folia_cmd(
+    folia_bin: str,
+    recipe_dir: Path,
+    window_start: datetime.date,
+    window_end: datetime.date,
+    stations: list[str],
+) -> list[str]:
+    """The recipe invocation.
+
+    TODO(verify at integration): this assumes the parameter surface the binder
+    implements today, which is NOT the `inputs:`/`${inputs.*}` shape the design brief
+    sketched. Two things to confirm once `api_feed` lands and the recipe binds:
+      1. `--set name=value` is still the only override flag on `folia run`, and it
+         accepts a YAML flow sequence for an array parameter (a 1,186-element station
+         list is ~19 KB of argv; well under ARG_MAX but worth watching).
+      2. `prev_where` is still needed. It exists only because `{param: name}` substitutes
+         a WHOLE value and cannot be interpolated into a predicate string, so the window
+         would otherwise be written twice by hand. It is derived here, never passed in,
+         so it cannot drift from window_start. A structured predicate on the table-query
+         source retires it (.tickets/impl/refresh-recipes/02).
+    `elements` is deliberately NOT passed: the recipe's default is the published element
+    set, and the bound value lands in the lock either way.
+    """
+    return [
+        folia_bin, "run", str(recipe_dir), "--local",
+        "--set", f"window_start={window_start.isoformat()}",
+        "--set", f"window_end={window_end.isoformat()}",
+        "--set", f"prev_where=date < '{window_start.isoformat()}'",
+        "--set", f"stations={yaml_list(stations)}",
+    ]
+
+
+def stage_recipe(workdir: Path) -> Path:
+    """Run from a copy. `folia run <dir>` writes .folia/ and the lock beside the recipe,
+    and the recipe lives in the git tree."""
+    run_dir = workdir / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(RECIPE_DIR / "folia.yaml", run_dir / "folia.yaml")
+    return run_dir
+
+
+def validate(con, produced: Path, published: dict, published_url: str, window_end: datetime.date, wy_start: datetime.date) -> dict:
+    """Everything that must be true before these bytes replace a published object.
+
+    Raises on the first failure. Nothing here is recoverable in-process: a schema drift
+    or a shrunk table means the run is wrong, not that it needs a retry.
+    """
+    fresh = published_stats(con, str(produced))
+
+    if fresh["schema"] != published["schema"]:
+        published_cols = dict(published["schema"])
+        for name, dtype in fresh["schema"]:
+            if published_cols.get(name) != dtype:
+                raise SystemExit(f"schema drift at column {name!r}: produced {dtype}, published {published_cols.get(name)}")
+        raise SystemExit(f"schema drift: produced {len(fresh['schema'])} columns, published {len(published['schema'])}")
+
+    floor = int(published["rows"] * MIN_ROW_RATIO)
+    if fresh["rows"] < floor:
+        raise SystemExit(f"row count shrank: {fresh['rows']:,} < {floor:,} ({MIN_ROW_RATIO:.0%} of {published['rows']:,})")
+
+    if fresh["max_date"] != window_end:
+        raise SystemExit(f"max(date) is {fresh['max_date']}, expected the window end {window_end}")
+    # A station archive is sparse: the first reading of a water year need not land on
+    # Oct 1. Reject dates outside the active water year, not a legitimate later first day.
+    if not dates_within_water_year(fresh, wy_start):
+        next_start = datetime.date(wy_start.year + 1, 10, 1)
+        raise SystemExit(
+            f"date span {fresh['min_date']} .. {fresh['max_date']} is outside "
+            f"water year {wy_start} .. {next_start - datetime.timedelta(days=1)}"
+        )
+
+    before = element_counts(con, published_url)
+    after = element_counts(con, str(produced))
+    print(f"  rows {published['rows']:,} -> {fresh['rows']:,} ({fresh['rows'] - published['rows']:+,})")
+    print(f"  dates {fresh['min_date']} .. {fresh['max_date']}")
+    for element in sorted(set(before) | set(after)):
+        delta = after.get(element, 0) - before.get(element, 0)
+        print(f"    {element:<8} {before.get(element, 0):>9,} -> {after.get(element, 0):>9,} ({delta:+,})")
+    return fresh
+
+
+def assemble_latest(con, archive: str, current: Path, out: Path, wy_end: datetime.date) -> None:
+    """The newest reading per (station, element, depth) series.
+
+    repack.py's SQL, reading the published archive plus the refreshed current file
+    instead of the raw crawl. The archive read is a full remote scan (the file is sorted
+    by element/depth/station/date, so a date predicate prunes nothing); the cheaper
+    alternative is an arg-max over the previous latest.parquet unioned with the new
+    current file, but that never re-applies the trailing cutoff, so a series that goes
+    silent would keep a stale row forever. Correctness over the scan.
+    """
+    # v3: sensor_ordinal is part of the series key (finding F1) — without it this
+    # arg_max coin-flips between co-located sensors, which is the exact defect the
+    # engine's latest_record refused on.
+    cols = "station_triplet, network, state, element, depth_in, sensor_ordinal, date, value, qc_flag"
+    con.execute(
+        f"""
+        CREATE OR REPLACE VIEW latest_rows AS
+          SELECT {cols} FROM read_parquet('{archive}')
+          UNION ALL
+          SELECT {cols} FROM read_parquet('{current}');
+        COPY (SELECT station_triplet, network, state, element, depth_in, sensor_ordinal,
+                     CAST(arg_max(date, date) AS timestamp) AS datetime,
+                     'DAILY' AS duration,
+                     arg_max(value, date) AS value, arg_max(qc_flag, date) AS qc_flag
+              FROM latest_rows WHERE date >= DATE '{wy_end}' - INTERVAL {LATEST_TRAILING_DAYS} DAY
+              GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY element, depth_in, station_triplet, sensor_ordinal)
+          TO '{out}' (FORMAT parquet, COMPRESSION zstd);
+        """
+    )
+
+
+def upload(paths: dict[str, Path], do_upload: bool) -> bool:
+    """Publish, or print what publishing would do. Default is dry."""
+    env = {**os.environ, **S3_CHECKSUM_ENV}
+    for key, local in paths.items():
+        cmd = [
+            "aws", "s3", "cp", str(local), S3_BASE + key,
+            "--endpoint-url", S3_ENDPOINT, "--region", S3_REGION,
+        ]
+        if not do_upload:
+            print(f"  DRY: {' '.join(cmd)}")
+            continue
+        print(f"  {' '.join(cmd)}")
+        subprocess.run(cmd, check=True, env=env)
+    return do_upload
+
+
+def stations_index_to_publish(publish_dir: Path, built_on: datetime.date) -> dict[str, Path]:
+    """Build stations.json from the published stations.parquet; return it only when the
+    published index is missing or was built from a different parquet (version.sha256).
+
+    stations.parquet itself is rewritten by fetch_stations.py, not here, so this keeps the
+    index true to whichever parquet is live and adds nothing to the upload otherwise."""
+    import urllib.error
+    import urllib.request
+
+    from stations_index import build_index, dumps
+
+    publish_dir.mkdir(parents=True, exist_ok=True)
+    parquet = publish_dir / "stations.parquet.read"
+    with urllib.request.urlopen(PUBLISH_BASE + "stations.parquet", timeout=120) as r:
+        parquet.write_bytes(r.read())
+    index = build_index(parquet, built_on)
+    parquet.unlink()
+    try:
+        with urllib.request.urlopen(PUBLISH_BASE + "stations.json", timeout=60) as r:
+            live = json.load(r)["version"]["sha256"]
+    except (urllib.error.HTTPError, KeyError, ValueError):
+        live = None
+    if live == index["version"]["sha256"]:
+        print(f"stations.json is current (parquet sha256 {live[:12]})")
+        return {}
+    out = publish_dir / "stations.json"
+    out.write_text(dumps(index), encoding="utf-8")
+    print(f"stations.json {'missing' if live is None else 'stale'}: built {index['count']} stations from parquet sha256 {index['version']['sha256'][:12]}")
+    return {"stations.json": out}
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--workdir", required=True, help="run tree: staged recipe, publish files, locks, ledger")
+    ap.add_argument("--folia-bin", default=None, help="engine CLI override (defaults to this repo's Rust release binary)")
+    ap.add_argument("--window-days", type=int, default=WINDOW_DAYS)
+    ap.add_argument(
+        "--archive",
+        default=PUBLISH_BASE + "daily/archive.parquet",
+        help="archive.parquet for the latest.parquet assembly; a local copy avoids a full remote scan",
+    )
+    ap.add_argument(
+        "--latest-from",
+        choices=("driver", "recipe"),
+        default="driver",
+        help="who builds latest.parquet. `recipe` takes the recipe's latest_next output "
+        "instead of assembling it here; it is not the default because that layer cannot "
+        "mint the published `datetime` column and covers only the current water year "
+        "(both gaps are written out in the recipe)",
+    )
+    ap.add_argument("--dry-run", action="store_true", help="stop after validation; write nothing, record nothing")
+    ap.add_argument("--upload", action="store_true", help="actually publish (default prints the aws commands)")
+    ap.add_argument("--force", action="store_true", help="run even if the ledger says this window is done")
+    args = ap.parse_args()
+    folia_bin = resolve_folia_bin(args.folia_bin)
+
+    import duckdb
+
+    workdir = Path(args.workdir).expanduser()
+    workdir.mkdir(parents=True, exist_ok=True)
+    ledger_path = workdir / "refresh_ledger.jsonl"
+
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    window_start, window_end = target_window(today, args.window_days)
+    wy_start = water_year_start(window_end)
+    print(f"window {window_start} .. {window_end} (water year from {wy_start})")
+
+    # httpfs autoloads for https:// URLs; no INSTALL/LOAD needed.
+    con = duckdb.connect()
+    current_url = PUBLISH_BASE + "daily/current.parquet"
+    published = published_stats(con, current_url)
+    print(f"published: {published['rows']:,} rows, {published['min_date']} .. {published['max_date']}")
+
+    try:
+        preflight_current(published, wy_start, published_schema(con, args.archive))
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
+
+    done = completed_run(read_ledger(ledger_path), window_start, window_end)
+    if done and published["max_date"] >= window_end and not args.force:
+        print(f"no-op: ledger says this window was published at {done['run_at']} and the live file already reaches {published['max_date']}")
+        return
+
+    stations = active_triplets(con, PUBLISH_BASE + "stations.parquet")
+    print(f"{len(stations)} active stations in {'/'.join(NETWORKS)}")
+
+    run_dir = stage_recipe(workdir)
+    cmd = build_folia_cmd(folia_bin, run_dir, window_start, window_end, stations)
+    print(f"running: {' '.join(cmd[:6])} ... ({len(cmd)} args)")
+    subprocess.run(cmd, check=True)
+
+    produced = run_dir / PRODUCED_REL
+    if not produced.exists():
+        raise SystemExit(f"recipe produced no table at {produced}")
+    print("validating:")
+    fresh = validate(con, produced, published, current_url, window_end, wy_start)
+
+    if args.dry_run:
+        print(f"dry run: stopping after validation; the table is at {produced}")
+        return
+
+    publish_dir = workdir / "publish"
+    (publish_dir / "daily").mkdir(parents=True, exist_ok=True)
+    current_out = publish_dir / "daily" / "current.parquet"
+    shutil.copy2(produced, current_out)
+    latest_out = publish_dir / "latest.parquet"
+    if args.latest_from == "recipe":
+        produced_latest = run_dir / PRODUCED_LATEST_REL
+        if not produced_latest.exists():
+            raise SystemExit(f"--latest-from recipe, but the recipe wrote no table at {produced_latest}")
+        shutil.copy2(produced_latest, latest_out)
+        print(f"took {latest_out} from the recipe ({latest_out.stat().st_size:,} bytes)")
+    else:
+        # The trailing cutoff is anchored on the last completed water year, exactly as
+        # repack.py anchors it.
+        assemble_latest(con, args.archive, current_out, latest_out, wy_start - datetime.timedelta(days=1))
+        print(f"assembled {latest_out} ({latest_out.stat().st_size:,} bytes)")
+
+    print("upload:")
+    to_upload = {"daily/current.parquet": current_out, "latest.parquet": latest_out}
+    to_upload.update(stations_index_to_publish(publish_dir, today))
+    uploaded = upload(to_upload, args.upload)
+
+    lock = run_dir / LOCK_NAME
+    locks_dir = workdir / "locks"
+    locks_dir.mkdir(exist_ok=True)
+    lock_copy = locks_dir / f"{today.isoformat()}.lock.json"
+    lock_digest = None
+    if lock.exists():
+        shutil.copy2(lock, lock_copy)
+        lock_digest = sha256(lock_copy)
+    else:
+        print(f"  WARNING: no {LOCK_NAME} beside the staged recipe; this run has no receipt", file=sys.stderr)
+
+    entry = {
+        "run_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "window_start": window_start.isoformat(),
+        "window_end": window_end.isoformat(),
+        "rows_before": published["rows"],
+        "rows_after": fresh["rows"],
+        "lock_sha256": lock_digest,
+        "uploaded": uploaded,
+        "output_paths": [str(p) for p in to_upload.values()],
+    }
+    with ledger_path.open("a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+    print(f"ledger: {ledger_path} (+1 line, uploaded={uploaded})")
+
+
+if __name__ == "__main__":
+    main()

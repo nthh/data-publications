@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Backfill AWDB daily series into partitioned long-format parquet.
+
+Batched, polite, resumable:
+  - one GET per (state, network, chunk of <=20 triplets): all requested elements,
+    full period of record (beginDate 1900-01-01);
+  - a (network, state) partition is written atomically and skipped on rerun
+    (delete the file to refetch);
+  - 0.5 s between requests, single-threaded — the archive is small and the
+    API is a shared public service.
+
+Long format: station_triplet, element, depth_in (int16, inches below surface as a
+negative number; null for non-soil elements), date (date32), value (float32),
+qc_flag / qa_flag (NRCS quality flags, e.g. V=valid E=edited S=suspect),
+orig_value / orig_qc_flag (the pre-edit reading where NRCS revised it; null = never
+edited), sorted (element, depth_in, station_triplet, date), zstd. Semi-monthly SNOW-course
+history predating telemetry is a separate duration on the API (TRACKER O-3)
+and is NOT in this pass — v0 is `duration=DAILY` everywhere.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+import urllib.parse
+import urllib.request
+from datetime import date
+from pathlib import Path
+
+AWDB = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1"
+V0_ELEMENTS = ("WTEQ", "SNWD", "PREC", "TOBS", "TMAX", "TMIN")
+# v1.1 supplement (TRACKER 2026-08-31 hourly-probe entry): soil moisture/temperature at
+# every sensor depth, mean daily temperature, incremental precipitation. `EL:*` requests
+# all depths; each returned series carries heightDepth (inches, negative below surface).
+# Bare codes return NOTHING for soil elements — the wildcard is required, probed 2026-08-31.
+V11_ELEMENTS = ("SMS:*", "STO:*", "TAVG", "PRCP")
+# v2 (Nathan 2026-09-01, "let's ship those valuable elements"): ONE clean crawl with the
+# final schema. Adds snow density, snow/rain ratio, snow-adjusted precip — and, on every
+# row, the QC/QA flags and pre-edit original values (probe caught a live retro-edit:
+# 2026-01-01 WTEQ 8.6 "V" -> 8.2 "E"). Flags ride the same response; they cannot be
+# bolted onto existing rows, which is why v2 refetches everything.
+V2_ELEMENTS = V11_ELEMENTS + ("WTEQ", "SNWD", "PREC", "TOBS", "TMAX", "TMIN", "SNDN", "SNRR", "PRCPSA")
+V3_ELEMENTS = tuple(
+    f"{e.split(':')[0]}:*:*"
+    for e in ("WTEQ", "SNWD", "PREC", "TOBS", "TMAX", "TMIN", "TAVG", "PRCP", "SMS", "STO", "SNDN", "SNRR", "PRCPSA")
+)
+# v3 (Nathan 2026-09-02, "fix and overwrite"): capture stationElement.ordinal as
+# sensor_ordinal, and request EVERY element as the three-token wildcard `ELEM:*:*`
+# (elementCode:heightDepth:ordinal). Probed 2026-09-02 on 1121:AZ:SNTL: bare `TAVG`
+# returns ordinal 1 ONLY; `TAVG:*:*` returns ordinal 1 AND its second thermometer
+# (ordinal 99, values ~1F apart). v2's bare codes therefore silently EXCLUDED every
+# secondary sensor for non-soil elements — thousands of series missing — while the
+# soil `SMS:*`/`STO:*` two-token form happened to return all ordinals and produced
+# the 203,408 duplicate keys instead. One spelling fixes both defects. AWDB reports co-located sensors (a second thermometer, paired soil
+# probes at one depth) as separate series distinguished ONLY by ordinal; dropping it
+# collapsed 3,632 (station, element) series at 934 stations into duplicate keys —
+# 203,408 duplicate rows in the published current.parquet, first surfaced when the
+# refresh recipe's latest_record op REFUSED to arg-max over a tie (refresh-recipes/03
+# finding F1). Same rationale as v2's flags: an identity column cannot be bolted onto
+# existing rows, so v3 refetches everything.
+CHUNK = 10  # probed 2026-08-31: 10 -> 200, 15 -> 400, 20 -> timeout
+# The ceiling is PAYLOAD-dependent: with all 13 v2 elements + flags, 10 400s fast but 5
+# TIMES OUT (probed CO 2026-09-01: 10 -> 400 in 21s, 5 -> timeout at 130s, 3 -> OK 63s),
+# and every timeout burns the full urlopen timeout before the split — the v2 AZ pilot's
+# 16x slowdown. Pass --chunk 3 for the 13-element crawl.
+SLEEP_S = 0.5
+
+
+def fetch_chunk(triplets: list[str], elements: tuple[str, ...], begin: str, end: str) -> list[dict]:
+    """One GET for a triplet chunk; on 400/timeout, SPLIT the chunk and recurse.
+
+    The API 400s (not 413s) past ~10 triplets of multi-decade six-element daily
+    data and can time out near the edge, so a failing chunk is halved down to
+    singles; a single station that still fails is reported and skipped by name.
+    5xx gets three backoff retries; 4xx never does (deterministic).
+    """
+    q = urllib.parse.urlencode(
+        {
+            "stationTriplets": ",".join(triplets),
+            "elements": ",".join(elements),
+            "duration": "DAILY",
+            "beginDate": begin,
+            "endDate": end,
+            "periodRef": "END",
+            "returnFlags": "true",
+            "returnOriginalValues": "true",
+        }
+    )
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(f"{AWDB}/data?{q}", timeout=300) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                break  # deterministic: split, never retry
+            time.sleep(5 * (attempt + 1))
+        except Exception:  # noqa: BLE001 — timeout/reset: treat like a heavy chunk
+            break
+    if len(triplets) == 1:
+        print(f"    SKIP {triplets[0]}: request keeps failing at chunk size 1")
+        return []
+    mid = len(triplets) // 2
+    return fetch_chunk(triplets[:mid], elements, begin, end) + fetch_chunk(triplets[mid:], elements, begin, end)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stations", required=True, help="stations.parquet from fetch_stations.py")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--states", default="", help="comma list to restrict (pilot); empty = all")
+    ap.add_argument(
+        "--networks",
+        default="SNTL,SNTLT,SCAN",
+        help="networks for the DAILY pass. SNOW (manual courses) is excluded by default: "
+        "probed UT 2026-08-31, all 179 course stations answer 200 with zero DAILY values — "
+        "their record is SEMIMONTHLY (month/monthPart shape) and gets its own pass (TRACKER O-3).",
+    )
+    ap.add_argument(
+        "--elements",
+        default=",".join(V0_ELEMENTS),
+        help="element specs for the /data call; `EL:*` fetches all sensor depths "
+        f"(v1.1 supplement: {','.join(V11_ELEMENTS)})",
+    )
+    ap.add_argument(
+        "--subdir",
+        default="daily",
+        help="raw partition subtree under --out; a supplement pass uses its own "
+        "subtree so v0 partitions keep their resume semantics untouched",
+    )
+    ap.add_argument("--end", default=date.today().isoformat())
+    ap.add_argument("--chunk", type=int, default=CHUNK, help="triplets per request (see CHUNK note)")
+    args = ap.parse_args()
+    elements = tuple(e.strip() for e in args.elements.split(",") if e.strip())
+    base_codes = {e.split(":")[0] for e in elements}
+
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    st = pq.read_table(args.stations, columns=["station_triplet", "state", "network"])
+    nets = [n.strip().upper() for n in args.networks.split(",") if n.strip()]
+    st = st.filter(pc.is_in(st.column("network"), value_set=pa.array(nets)))
+    if args.states:
+        keep = [s.strip().upper() for s in args.states.split(",")]
+        st = st.filter(pc.is_in(st.column("state"), value_set=pa.array(keep)))
+    parts: dict[tuple[str, str], list[str]] = {}
+    for triplet, state, network in zip(
+        st.column("station_triplet").to_pylist(),
+        st.column("state").to_pylist(),
+        st.column("network").to_pylist(),
+    ):
+        parts.setdefault((network, state), []).append(triplet)
+
+    out = Path(args.out).expanduser()
+    total_rows = 0
+    t0 = time.time()
+    for (network, state), triplets in sorted(parts.items()):
+        dest = out / args.subdir / network / f"{state}.parquet"
+        if dest.exists():
+            print(f"skip {network}/{state} (exists, {len(triplets)} stations)")
+            continue
+        trip_col: list[str] = []
+        elem_col: list[str] = []
+        depth_col: list[int | None] = []
+        ord_col: list[int | None] = []
+        date_col: list[str] = []
+        val_col: list[float] = []
+        qc_col: list[str | None] = []
+        qa_col: list[str | None] = []
+        ov_col: list[float | None] = []
+        oqc_col: list[str | None] = []
+        for i in range(0, len(triplets), args.chunk):
+            chunk = triplets[i : i + args.chunk]
+            blocks = fetch_chunk(chunk, elements, "1900-01-01", args.end)
+            for block in blocks:
+                triplet = block.get("stationTriplet", "")
+                for series in block.get("data", []):
+                    se = series.get("stationElement", {})
+                    elem = se.get("elementCode", "")
+                    if elem not in base_codes:
+                        continue
+                    hd = se.get("heightDepth")
+                    if isinstance(hd, dict):  # defensive: some AWDB shapes nest {value, unitCd}
+                        hd = hd.get("value")
+                    depth = int(hd) if hd is not None else None
+                    # v3: the sensor identity. AWDB's default is 1; a missing field is
+                    # recorded AS 1 rather than null so the series key is total.
+                    ordinal = se.get("ordinal")
+                    ordinal = int(ordinal) if ordinal is not None else 1
+                    for v in series.get("values", []):
+                        if v.get("value") is None:
+                            continue
+                        trip_col.append(triplet)
+                        elem_col.append(elem)
+                        depth_col.append(depth)
+                        ord_col.append(ordinal)
+                        date_col.append(v["date"])
+                        val_col.append(float(v["value"]))
+                        qc_col.append(v.get("qcFlag"))
+                        qa_col.append(v.get("qaFlag"))
+                        # AWDB echoes origValue/origQcFlag even when nothing was revised
+                        # (76% of rows in the AZ probe). Keep them only when they differ,
+                        # so null reads as "never revised".
+                        ov, oqc = v.get("origValue"), v.get("origQcFlag")
+                        if ov == v.get("value") and oqc == v.get("qcFlag"):
+                            ov, oqc = None, None
+                        ov_col.append(float(ov) if ov is not None else None)
+                        oqc_col.append(oqc)
+            print(
+                f"  {network}/{state}: {min(i + args.chunk, len(triplets))}/{len(triplets)} stations, "
+                f"{len(val_col):,} rows so far"
+            )
+            time.sleep(SLEEP_S)
+        # Explicit types throughout: an untyped empty list is null-typed and strptime
+        # has no kernel for it. A zero-row partition still writes (schema-stable), so
+        # resume skips it instead of refetching an empty network every run.
+        table = pa.table(
+            {
+                "station_triplet": pa.array(trip_col, pa.string()),
+                "element": pa.array(elem_col, pa.string()),
+                "depth_in": pa.array(depth_col, pa.int16()),
+                "sensor_ordinal": pa.array(ord_col, pa.int16()),
+                "date": pc.cast(
+                    pc.strptime(pa.array(date_col, pa.string()), format="%Y-%m-%d", unit="s"),
+                    pa.date32(),
+                ),
+                "value": pa.array(val_col, pa.float32()),
+                "qc_flag": pa.array(qc_col, pa.string()),
+                "qa_flag": pa.array(qa_col, pa.string()),
+                "orig_value": pa.array(ov_col, pa.float32()),
+                "orig_qc_flag": pa.array(oqc_col, pa.string()),
+            }
+        )
+        table = table.sort_by(
+            [
+                ("element", "ascending"),
+                ("depth_in", "ascending"),
+                ("station_triplet", "ascending"),
+                ("sensor_ordinal", "ascending"),
+                ("date", "ascending"),
+            ]
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".tmp.parquet")
+        pq.write_table(table, tmp, compression="zstd")
+        tmp.rename(dest)
+        total_rows += table.num_rows
+        print(f"wrote {dest} ({table.num_rows:,} rows, {dest.stat().st_size:,} bytes)")
+    print(f"done: {total_rows:,} new rows in {time.time() - t0:.0f}s")
+
+
+if __name__ == "__main__":
+    main()
