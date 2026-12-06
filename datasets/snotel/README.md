@@ -73,7 +73,7 @@ Checked on 2026-12-05: running `stations_index.py` on the hosted `stations.parqu
 
 The daily archive, its refresh, the sensor inventory and the normals are built by Folia's
 `commons/publish/snotel-parquet` and `registry/recipes/snotel-refresh`. Their exact bytes at Folia
-commit `cd9d3f633fc20b94acc68bc21090e800669390b6` are in [provenance/](provenance/README.md). They
+commit `1b4e1a7507b5625276b1e035284d5d55cdd70247` are in [provenance/](provenance/README.md). They
 were not run from this repository.
 
 ## Refresh
